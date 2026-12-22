@@ -115,7 +115,7 @@ Read next: the module docstring of `session.py`.
 
 ### Per-account proxy routing
 
-`cswap proxy` stores an upstream URL on the slot. A launch through `cswap run` that needs managed routing starts a detached loopback CONNECT server from `proxy.py` and puts its URL in Claude's `HTTPS_PROXY`. An isolated session reads its own slot at launch and keeps that route; a default-login launch reads `activeAccountNumber` after every switch. A changed route closes established tunnels so reconnects cannot keep the old account's egress. The router watches the Claude process id and exits with it.
+`cswap proxy` stores an upstream URL on the slot. URLs containing user information are sealed by `protection.py`. A launch through `cswap run` that needs managed routing starts a detached loopback CONNECT server from `proxy.py` and puts its URL in Claude's `HTTPS_PROXY`. An isolated session reads its own slot at launch and keeps that route; a default-login launch reads `activeAccountNumber` after every switch. A changed route closes established tunnels so reconnects cannot keep the old account's egress. The router watches the Claude process id and exits with it.
 
 `oauth.py` reads the current account's upstream from a context variable. `switcher.py` binds that context around each usage worker and the refresh gate, and `signin.py` starts an in-process loopback router for a stored account's re-login. `ProxyHandler` targets that loopback URL, which gives urllib the same HTTP and SOCKS5 support as a Claude launch.
 

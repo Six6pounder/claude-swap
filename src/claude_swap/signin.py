@@ -143,9 +143,9 @@ def sign_in_env(
     env["ANTHROPIC_CONFIG_DIR"] = str(scratch / "anthropic")
     if not open_browser:
         env["BROWSER"] = "true"
-    if proxy_url:
+    if proxy_url is not None:
         network_proxy.proxy_environment(
-            env, network_proxy.local_proxy_url(proxy_url)
+            env, network_proxy.local_proxy_url(proxy_url) if proxy_url else ""
         )
     return env
 

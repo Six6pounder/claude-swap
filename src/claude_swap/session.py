@@ -798,10 +798,20 @@ class SessionManager:
             has_proxies = getattr(self.switcher, "has_account_proxies", None)
             if has_proxies is None or not has_proxies():
                 return env
+            live = account_num or self.switcher.current_account_number()
+            data = self.switcher._get_sequence_data() or {}
+            if not live or live != str(data.get("activeAccountNumber")):
+                raise SessionError(
+                    "The live login and proxy selection disagree. "
+                    "Select the intended account with cswap switch before launching."
+                )
         else:
-            get_proxy = getattr(self.switcher, "account_proxy_url", None)
-            if account_num is None or get_proxy is None or not get_proxy(account_num):
+            get_route = getattr(self.switcher, "account_route", None)
+            route = get_route(account_num) if account_num and get_route else None
+            if route is None:
                 return env
+            if not route:
+                return network_proxy.proxy_environment(env, "")
         local_url = network_proxy.start_detached_proxy(
             self.switcher.sequence_file,
             None if follow_active else account_num,
@@ -917,7 +927,9 @@ class SessionManager:
             env = dict(os.environ)
             # Run on the default login, not on the preset profile.
             env.pop("CLAUDE_CONFIG_DIR", None)
-            env = self._managed_proxy_env(env, follow_active=True)
+            env = self._managed_proxy_env(
+                env, account_num=account_num, follow_active=True
+            )
             self._exec(claude_bin, claude_args, env=env)
         if config_dir_preset:
             warning(

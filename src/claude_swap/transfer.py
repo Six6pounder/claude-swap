@@ -635,6 +635,9 @@ def import_accounts(
             new_record["kind"] = "api_key"
         if entry.get("alias"):
             new_record["alias"] = entry["alias"]
+        previous = data["accounts"].get(target_num, {})
+        if existing_slot is not None and "proxy" in previous:
+            new_record["proxy"] = previous["proxy"]
         data["accounts"][target_num] = new_record
         if int(target_num) not in data["sequence"]:
             data["sequence"].append(int(target_num))

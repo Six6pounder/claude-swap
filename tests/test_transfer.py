@@ -2372,3 +2372,14 @@ def test_gpg_export(temp_home):
         with pytest.raises(TransferError):
             export_accounts(src, str(path), gpg=True)
         assert path.read_bytes().strip() == armor
+
+
+def test_proxy_is_local_and_survives_force_import(temp_home):
+    switcher = _linux_switcher(temp_home)
+    _seed_account(switcher, 1, "alice@example.com")
+    switcher.set_account_proxy("1", "http://proxy.test:8080")
+    path = temp_home / "backup.json"
+    export_accounts(switcher, str(path))
+    assert "proxy.test" not in path.read_text()
+    import_accounts(switcher, str(path), force=True)
+    assert switcher.account_proxy_url("1") == "http://proxy.test:8080"

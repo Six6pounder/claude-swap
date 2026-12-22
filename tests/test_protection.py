@@ -81,3 +81,14 @@ def test_missing_marker_keeps_protection(protected_store):
     assert protection.encode(directory, "sample").startswith("cswap1:")
     assert protection.enable(root) == 0
     assert (directory / ".protection-v1").is_file()
+
+
+def test_authenticated_proxy_round_trip(protected_store):
+    from claude_swap import proxy
+
+    protection.enable(protected_store)
+    url = "socks5://example:sample@proxy.test:1080"
+    sealed = proxy.stored_proxy(protected_store / "credentials", url)
+    assert sealed.startswith("cswap1:")
+    assert "sample" not in sealed
+    assert proxy.record_proxy({"proxy": sealed}) == url

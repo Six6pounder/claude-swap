@@ -1396,14 +1396,23 @@ class ClaudeAccountSwitcher:
         """The account's upstream URL, or None for its ordinary network route."""
         data = self._get_sequence_data() or {}
         record = data.get("accounts", {}).get(str(account_num), {})
-        proxy_url = record.get("proxy")
-        return proxy_url if isinstance(proxy_url, str) and proxy_url else None
+        return network_proxy.record_proxy(record)
+
+    def account_route(self, account_num: str) -> str | None:
+        """None inherits the environment, an empty route explicitly goes direct."""
+        accounts = (self._get_sequence_data() or {}).get("accounts", {})
+        if not any(isinstance(r, dict) and "proxy" in r for r in accounts.values()):
+            return None
+        record = accounts.get(str(account_num))
+        if not isinstance(record, dict):
+            raise network_proxy.ProxyError("Cannot determine the account route")
+        return network_proxy.record_proxy(record) or ""
 
     def has_account_proxies(self) -> bool:
         """Whether any slot needs a managed router for a default-login launch."""
         data = self._get_sequence_data() or {}
         return any(
-            isinstance(record, dict) and bool(record.get("proxy"))
+            isinstance(record, dict) and "proxy" in record
             for record in data.get("accounts", {}).values()
         )
 
@@ -1413,11 +1422,10 @@ class ClaudeAccountSwitcher:
         rows = []
         for num in data.get("sequence", []):
             record = data.get("accounts", {}).get(str(num), {})
-            proxy_url = record.get("proxy")
             rows.append((
                 str(num),
                 record.get("email", ""),
-                proxy_url if isinstance(proxy_url, str) and proxy_url else None,
+                network_proxy.record_proxy(record),
             ))
         return rows
 
@@ -1430,14 +1438,13 @@ class ClaudeAccountSwitcher:
             if proxy_url is not None
             else None
         )
-        account_num, email, data, record = self._resolve_for_policy_write(identifier)
-        if normalized is None:
-            changed = "proxy" in record
-            record.pop("proxy", None)
-        else:
-            changed = record.get("proxy") != normalized
-            record["proxy"] = normalized
-        if changed:
+        stored = network_proxy.stored_proxy(self.credentials_dir, normalized) if normalized else None
+        with FileLock(self.lock_file):
+            account_num, email, data, record = self._resolve_for_policy_write(identifier)
+            if stored is None:
+                record.pop("proxy", None)
+            else:
+                record["proxy"] = stored
             data["lastUpdated"] = get_timestamp()
             self._write_json(self.sequence_file, data)
         return account_num, email, normalized
@@ -2316,8 +2323,12 @@ class ClaudeAccountSwitcher:
             if token is None:
                 continue
             started_at = store.clock()
-            with network_proxy.route_requests(self.account_proxy_url(str(num))):
-                fetched = subscription.fetch_plan(token)
+            try:
+                with network_proxy.route_requests(self.account_route(str(num))):
+                    fetched = subscription.fetch_plan(token)
+            except network_proxy.ProxyError:
+                self._logger.warning("Subscription proxy unavailable for slot %s", num)
+                continue
             slot_uuid = (accounts.get(str(num), {}).get("uuid") or "").strip()
             if fetched.plan is not None and subscription.matches_slot(
                 fetched, slot_uuid, org_uuid
@@ -4475,7 +4486,7 @@ class ClaudeAccountSwitcher:
         data = self._get_sequence_data() or {}
         slot = self._find_account_slot(data, email, org_uuid)
         with network_proxy.route_requests(
-            self.account_proxy_url(slot) if slot is not None else None
+            self.account_route(slot) if slot is not None else None
         ):
             profile = oauth.fetch_oauth_profile(token)
         if not profile:
@@ -5392,7 +5403,7 @@ class ClaudeAccountSwitcher:
             "sso": sso,
             "open_browser": open_browser,
         }
-        proxy_url = self.account_proxy_url(target) if target is not None else None
+        proxy_url = self.account_route(target) if target is not None else None
         if proxy_url is not None:
             sign_in_options["proxy_url"] = proxy_url
         result = signin.run(self.backup_dir, **sign_in_options)
@@ -5417,7 +5428,7 @@ class ClaudeAccountSwitcher:
                 f"{self._OTHER_ACCOUNT_HINT}"
             )
         with network_proxy.route_requests(
-            self.account_proxy_url(target) if target is not None else None
+            self.account_route(target) if target is not None else None
         ):
             credentials = self._reject_foreign_credential_capture(
                 result.credentials,
@@ -6606,9 +6617,10 @@ class ClaudeAccountSwitcher:
             if verdict is False:
                 return  # known-foreign lineage; already warned
             if verdict is not True:
-                resolved = oauth.fetch_oauth_profile(
-                    oauth.extract_access_token(creds) or ""
-                )
+                with network_proxy.route_requests(self.account_route(account_num)):
+                    resolved = oauth.fetch_oauth_profile(
+                        oauth.extract_access_token(creds) or ""
+                    )
                 if resolved is None:
                     self._logger.debug(
                         "Ownership probe for account %s's drifted live "
@@ -6746,7 +6758,7 @@ class ClaudeAccountSwitcher:
         last_usage: dict | None = None,
     ) -> FetchRecord:
         """Fetch through this account's upstream, independently of other workers."""
-        with network_proxy.route_requests(self.account_proxy_url(str(account_info[0]))):
+        with network_proxy.route_requests(self.account_route(str(account_info[0]))):
             return self._fetch_account_usage_routed(
                 account_info, rejected_fp, last_usage
             )
@@ -8821,7 +8833,7 @@ class ClaudeAccountSwitcher:
         if not access_token:
             return result  # raw API key / garbled JSON — nothing to resolve
         try:
-            with network_proxy.route_requests(self.account_proxy_url(slot)):
+            with network_proxy.route_requests(self.account_route(slot)):
                 result["resolved"] = oauth.fetch_oauth_profile(access_token)
         except Exception as e:
             # fetch_oauth_profile swallows its own failures; this belt keeps

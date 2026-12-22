@@ -210,12 +210,20 @@ def test_proxy_environment_pins_https_and_removes_anthropic_bypasses():
 class TestProxyStore(PolicyStoreBase):
     def test_set_list_and_unset(self, temp_home, capsys, monkeypatch):
         switcher = self._fleet(temp_home)
+        lookup = {}
+        def encode(directory, url):
+            lookup["cswap1:fixture"] = url
+            return "cswap1:fixture"
+
+        monkeypatch.setattr(proxy.protection, "encode", encode)
+        monkeypatch.setattr(proxy.protection, "decode", lambda raw: lookup[raw.decode()])
         num, email, url = switcher.set_account_proxy(
             "2", "http://user:secret@proxy.test:3128"
         )
         assert (num, email, url) == (
             "2", "account-2@example.test", "http://user:secret@proxy.test:3128"
         )
+        assert "secret" not in switcher.sequence_file.read_text()
         assert switcher.has_account_proxies()
         assert switcher.account_proxy_url("1") is None
 
@@ -293,7 +301,9 @@ def test_session_proxy_env_is_fixed_or_follows_active(monkeypatch, temp_home):
     fixed = manager._managed_proxy_env({}, account_num="2")
     assert fixed["HTTPS_PROXY"] == "http://127.0.0.1:92"
     assert manager._managed_proxy_env({}, account_num="1") == {}
-    following = manager._managed_proxy_env({}, follow_active=True)
+    with pytest.raises(proxy.ClaudeSwitchError, match="disagree"):
+        manager._managed_proxy_env({}, account_num="2", follow_active=True)
+    following = manager._managed_proxy_env({}, account_num="1", follow_active=True)
     assert following["HTTPS_PROXY"] == "http://127.0.0.1:90"
 
 
@@ -433,3 +443,103 @@ def test_fixed_session_keeps_its_launch_route_after_slot_edits(tmp_path):
         first.close()
         second.close()
         target.close()
+
+
+def test_direct_then_proxy_then_direct_without_poll_delay(temp_home):
+    switcher = PolicyStoreBase()._fleet(temp_home)
+    direct = _Target("direct")
+    remote = _Target("proxied")
+    upstream = _HttpUpstream(remote)
+    switcher.set_account_proxy("2", f"http://127.0.0.1:{upstream.port}")
+    router = proxy.ProxyServer(sequence_file=switcher.sequence_file)
+    router.start()
+    try:
+        for slot, expected in [(1, b"direct"), (2, b"proxied"), (1, b"direct")]:
+            switcher.switch_to(str(slot), json_output=True)
+            with _open_tunnel(router.url, direct.port) as client:
+                assert _request(client, direct.port).endswith(expected)
+        assert upstream.targets == [f"127.0.0.1:{direct.port}"]
+    finally:
+        router.stop()
+        upstream.close()
+        remote.close()
+        direct.close()
+
+
+def test_bad_route_or_refused_proxy_never_reaches_direct_target(tmp_path):
+    target = _Target("direct")
+    sequence = tmp_path / "sequence.json"
+    sequence.write_text(json.dumps({"activeAccountNumber": 1, "accounts": {"1": {}}}))
+    router = proxy.ProxyServer(sequence_file=sequence)
+    router.start()
+    try:
+        with socket.socket() as refused:
+            refused.bind(("127.0.0.1", 0))
+            url = f"http://127.0.0.1:{refused.getsockname()[1]}"
+            for record in ({"proxy": url}, {"proxy": ""}, {"proxy": "cswap1:broken"}, None):
+                data = {"activeAccountNumber": 2, "accounts": {"2": record}}
+                atomic_write_text(sequence, json.dumps(data))
+                with socket.create_connection(router._server.server_address, timeout=3) as client:
+                    client.sendall(f"CONNECT 127.0.0.1:{target.port} HTTP/1.1\r\n\r\n".encode())
+                    assert b" 502 " in proxy._read_headers(client)
+    finally:
+        router.stop()
+        target.close()
+
+
+def test_oauth_managed_routes_ignore_ambient_proxy_and_exclusions(
+    temp_home, monkeypatch, real_open_no_redirect
+):
+    import http.client
+
+    switcher = PolicyStoreBase()._fleet(temp_home)
+    switcher.set_account_proxy("2", "http://proxy.test:3128")
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("https_proxy", "http://ambient.test:1234")
+    monkeypatch.setattr(proxy, "local_proxy_url", lambda url: "http://127.0.0.1:7777")
+    calls = []
+
+    def connect(connection):
+        calls.append((connection.host, connection.port, connection._tunnel_host))
+        raise OSError("test stop before TLS")
+
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", connect)
+    oauth._proxied_no_redirect_opener.cache_clear()
+    try:
+        for slot in ("1", "2"):
+            with proxy.route_requests(switcher.account_route(slot)):
+                with pytest.raises(urllib.error.URLError):
+                    oauth.open_no_redirect(urllib.request.Request("https://platform.claude.com/"), 1)
+        assert calls == [
+            ("platform.claude.com", 443, None),
+            ("127.0.0.1", 7777, "platform.claude.com"),
+        ]
+    finally:
+        oauth._proxied_no_redirect_opener.cache_clear()
+
+
+def test_unprotected_store_refuses_proxy_credentials(temp_home):
+    switcher = PolicyStoreBase()._fleet(temp_home)
+    before = switcher.sequence_file.read_bytes()
+    with pytest.raises(proxy.ProxyError, match="cswap protect"):
+        switcher.set_account_proxy("2", "http://user:example@proxy.test")
+    assert switcher.sequence_file.read_bytes() == before
+
+
+def test_isolated_direct_launch_clears_ambient_proxies(temp_home):
+    switcher = PolicyStoreBase()._fleet(temp_home)
+    switcher.set_account_proxy("2", "http://proxy.test:3128")
+    env = {"ALL_PROXY": "socks5://ambient", "https_proxy": "http://ambient"}
+    assert SessionManager(switcher)._managed_proxy_env(env, account_num="1") == {}
+
+
+def test_prompt_sets_proxy_without_echo(temp_home, monkeypatch, capsys):
+    switcher = PolicyStoreBase()._fleet(temp_home)
+    monkeypatch.setattr("os.geteuid", lambda: 1000, raising=False)
+    monkeypatch.setattr("getpass.getpass", lambda prompt: "http://user:hidden@proxy.test")
+    monkeypatch.setattr(proxy.protection, "encode", lambda *_: "cswap1:prompt")
+    monkeypatch.setattr(proxy.protection, "decode", lambda _: "http://user:hidden@proxy.test")
+    _proxy_command(["2", "--prompt"])
+    output = capsys.readouterr()
+    assert "hidden" not in output.out + output.err
+    assert switcher._get_sequence_data()["accounts"]["2"]["proxy"] == "cswap1:prompt"

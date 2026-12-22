@@ -1269,7 +1269,7 @@ def _proxy_command(argv: list[str]) -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  cswap proxy 2 http://user:pass@proxy.example:3128
+  cswap proxy 2 --prompt              # hidden input for authenticated URLs
   cswap proxy 2 socks5://proxy.example:1080
   cswap proxy 2 --unset
   cswap proxy                         # list every account's route
@@ -1277,11 +1277,24 @@ Examples:
     )
     parser.add_argument("account", nargs="?", metavar="NUM|EMAIL|ALIAS")
     parser.add_argument("proxy_url", nargs="?", metavar="URL")
+    parser.add_argument("--prompt", action="store_true", help="Read the URL without echo")
     parser.add_argument(
         "--unset", action="store_true", help="Use the ordinary network route"
     )
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args(argv)
+    if args.prompt:
+        import getpass
+        import warnings
+
+        if not args.account or args.proxy_url is not None or args.unset:
+            parser.error("--prompt requires an account and no other route option")
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                args.proxy_url = getpass.getpass("Proxy URL: ")
+        except (getpass.GetPassWarning, EOFError, OSError, KeyboardInterrupt):
+            parser.error("Cannot read the proxy URL securely")
     if args.unset and args.proxy_url is not None:
         parser.error("--unset does not take a URL")
     if args.unset and args.account is None:

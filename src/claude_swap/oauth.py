@@ -12,6 +12,7 @@ import socket
 import ssl
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -112,11 +113,18 @@ def _no_redirect_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(_NoRedirect)
 
 
+class _AccountProxyHandler(urllib.request.ProxyHandler):
+    def proxy_open(self, req, proxy, type):
+        # The default handler checks NO_PROXY and system exclusions even
+        # for an explicit proxy. A managed HTTPS route must always tunnel.
+        req.set_proxy(urllib.parse.urlsplit(proxy).netloc, "http")
+
+
 @functools.cache
 def _proxied_no_redirect_opener(proxy_url: str) -> urllib.request.OpenerDirector:
     """The no-redirect opener bound to one account's loopback router."""
-    local_url = network_proxy.local_proxy_url(proxy_url)
-    handler = urllib.request.ProxyHandler({"http": local_url, "https": local_url})
+    routes = {"https": network_proxy.local_proxy_url(proxy_url)} if proxy_url else {}
+    handler = _AccountProxyHandler(routes)
     return urllib.request.build_opener(handler, _NoRedirect)
 
 

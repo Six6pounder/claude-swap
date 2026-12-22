@@ -14,7 +14,6 @@ import contextlib
 import contextvars
 import functools
 import json
-import os
 import select
 import socket
 import socketserver
@@ -27,6 +26,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from claude_swap import protection
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.fsutil import atomic_write_text
 
@@ -80,6 +80,38 @@ def normalize_proxy_url(value: object) -> str:
     return urllib.parse.urlunsplit((scheme, parsed.netloc, "", "", ""))
 
 
+def stored_proxy(directory: Path, url: str) -> str:
+    """Only store authenticated routes when native protection is active."""
+    if urllib.parse.urlsplit(url).username is None:
+        return url
+    try:
+        sealed = protection.encode(directory, url)
+        if not sealed.startswith("cswap1:"):
+            raise ProxyError("Run cswap protect before storing proxy credentials")
+        if protection.decode(sealed.encode()) == url:
+            return sealed
+    except (OSError, ValueError):
+        pass
+    raise ProxyError("Could not protect proxy credentials")
+
+
+@functools.lru_cache(maxsize=32)
+def _decrypt_route(value: str) -> str:
+    return protection.decode(value.encode())
+
+
+def record_proxy(record: dict) -> str | None:
+    if "proxy" not in record:
+        return None
+    raw = record["proxy"]
+    try:
+        if isinstance(raw, str) and raw.startswith("cswap1:"):
+            raw = _decrypt_route(raw)
+        return normalize_proxy_url(raw)
+    except (ValueError, OSError):
+        raise ProxyError("Invalid or unavailable account proxy") from None
+
+
 def display_proxy_url(proxy_url: str) -> str:
     """Return a proxy URL safe to print, with any password replaced."""
     parsed = urllib.parse.urlsplit(proxy_url)
@@ -99,7 +131,7 @@ def display_proxy_url(proxy_url: str) -> str:
 @contextlib.contextmanager
 def route_requests(proxy_url: str | None):
     """Route oauth.py's urllib requests through one account's upstream."""
-    token = _CURRENT_PROXY.set(proxy_url or None)
+    token = _CURRENT_PROXY.set(proxy_url)
     try:
         yield
     finally:
@@ -115,7 +147,7 @@ def account_request_proxy(func):
 
     @functools.wraps(func)
     def routed(self, account_num, *args, **kwargs):
-        with route_requests(self.account_proxy_url(str(account_num))):
+        with route_requests(self.account_route(str(account_num))):
             return func(self, account_num, *args, **kwargs)
 
     return routed
@@ -135,26 +167,16 @@ def local_proxy_url(proxy_url: str) -> str:
 
 def proxy_environment(env: dict[str, str], local_url: str) -> dict[str, str]:
     """Select the loopback router without letting a broader proxy override it."""
-    env["HTTPS_PROXY"] = local_url
-    env["https_proxy"] = local_url
-    env.pop("ALL_PROXY", None)
-    env.pop("all_proxy", None)
-    for name in ("NO_PROXY", "no_proxy"):
-        if name not in env:
-            continue
-        kept = []
-        for entry in env[name].split(","):
-            entry = entry.strip()
-            normalized = entry.lstrip(".").lower()
-            if entry == "*" or normalized in (
-                "anthropic.com",
-                "api.anthropic.com",
-                "claude.ai",
-            ):
-                continue
-            if entry:
-                kept.append(entry)
-        env[name] = ",".join(kept)
+    for name in list(env):
+        if name.lower() in ("all_proxy", "https_proxy", "http_proxy"):
+            del env[name]
+        elif name.lower() == "no_proxy":
+            env[name] = ",".join(
+                entry.strip() for entry in env[name].split(",")
+                if entry.strip().lower() in ("localhost", "127.0.0.1", "::1", "[::1]")
+            )
+    if local_url:
+        env["HTTPS_PROXY"] = env["https_proxy"] = local_url
     return env
 
 
@@ -183,14 +205,13 @@ class _RouteSource:
         if self.sequence_file is None:
             return _Route("fixed", self.proxy_url)
         data = json.loads(self.sequence_file.read_text(encoding="utf-8"))
-        account = self.account
-        if account is None:
-            active = data.get("activeAccountNumber")
-            account = str(active) if active is not None else ""
-        record = data.get("accounts", {}).get(account, {})
-        raw = record.get("proxy") if isinstance(record, dict) else None
-        proxy_url = normalize_proxy_url(raw) if raw else None
-        return _Route(account, proxy_url)
+        if not isinstance(data, dict) or not isinstance(data.get("accounts"), dict):
+            raise ProxyError("Invalid account list")
+        account = self.account or str(data.get("activeAccountNumber"))
+        record = data["accounts"].get(account)
+        if not isinstance(record, dict):
+            raise ProxyError("Cannot determine the account route")
+        return _Route(account, record_proxy(record))
 
 
 class ProxyServer:
@@ -212,6 +233,7 @@ class ProxyServer:
             # live connections that still hold that account's credential.
             self.source = _RouteSource(proxy_url=self._route.proxy_url)
         self._route_lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
         self._connections: set[tuple[socket.socket, socket.socket]] = set()
         self._connections_lock = threading.Lock()
         self._server = _ConnectServer(("127.0.0.1", 0), _ConnectHandler, self)
@@ -268,22 +290,31 @@ class ProxyServer:
             _close_socket(client)
             _close_socket(upstream)
 
-    def _monitor(self) -> None:
-        while not self._stopped.wait(_ROUTE_POLL_S):
-            if self.parent_pid is not None and not _pid_alive(self.parent_pid):
-                self.stop()
-                return
-            if not self.source.follows_file:
-                continue
+    def refresh_route(self) -> _Route:
+        """Check the latest slot on CONNECT as well as while tunnels are idle."""
+        if not self.source.follows_file:
+            return self.route()
+        with self._refresh_lock:
             try:
                 route = self.source.read()
-            except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                continue
-            if route == self.route():
-                continue
-            with self._route_lock:
-                self._route = route
-            self._drop_connections()
+            except (OSError, ValueError, TypeError, ProxyError):
+                self._drop_connections()
+                raise ProxyError("Account route unavailable") from None
+            if route != self.route():
+                with self._route_lock:
+                    self._route = route
+                self._drop_connections()
+            return route
+
+    def _monitor(self) -> None:
+        from claude_swap.process_detection import is_pid_alive
+
+        while not self._stopped.wait(_ROUTE_POLL_S):
+            if self.parent_pid is not None and not is_pid_alive(self.parent_pid):
+                self.stop()
+                return
+            with contextlib.suppress(ProxyError):
+                self.refresh_route()
 
     def stop(self) -> None:
         if self._stopped.is_set():
@@ -316,7 +347,7 @@ class _ConnectHandler(socketserver.BaseRequestHandler):
             client.settimeout(_CONNECT_TIMEOUT_S)
             request = _read_headers(client)
             host, port = _connect_target(request)
-            route = self.server.owner.route()
+            route = self.server.owner.refresh_route()
             upstream = _open_upstream(route.proxy_url, host, port)
             pair = (client, upstream)
             if not self.server.owner.register(route, client, upstream):
@@ -492,16 +523,6 @@ def _close_socket(sock: socket.socket) -> None:
         sock.close()
 
 
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except (PermissionError, OSError):
-        return True
-    return True
-
-
 def start_detached_proxy(
     sequence_file: Path,
     account: str | None,
@@ -512,6 +533,7 @@ def start_detached_proxy(
     ready = sequence_file.parent / f".proxy-ready-{uuid.uuid4().hex}.json"
     command = [
         sys.executable,
+        "-P",
         "-m",
         "claude_swap.proxy",
         "--serve",

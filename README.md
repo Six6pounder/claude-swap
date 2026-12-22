@@ -146,7 +146,7 @@ The exact rules (margins, landing, polling cadence, tier handling) are in [docs/
 
 ### Per-account proxies
 
-Give each account a different egress IP with `cswap proxy 2 socks5://proxy.example:1080` (or an `http://` proxy), then launch through `cswap run`. Default-account launches follow manual and automatic switches onto the new account's proxy; isolated sessions stay on their own account's route. cswap's usage, token-refresh and re-login requests use the account's proxy too. See [docs/proxy.md](docs/proxy.md).
+Assign a [per-account proxy](docs/proxy.md) with `cswap proxy 2 socks5://proxy.example:1080`, then launch with `cswap run 2`. For authenticated proxies use `cswap protect` and `cswap proxy 2 --prompt`.
 
 ### Run multiple accounts at the same time (session mode)
 
