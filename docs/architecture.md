@@ -32,7 +32,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 
 **Storage and platform.** Leaf modules that the core calls.
 
-- `credentials.py`: `CredentialStore`, which decides Keychain or file and reads and writes both. `macos_keychain.py` wraps the `security` tool.
+- `credentials.py`: `CredentialStore`, which decides Keychain or file and reads and writes both. `protection.py` handles optional encryption and migration of file backups. `macos_keychain.py` wraps the `security` tool.
 - `paths.py`: resolves Claude Code's config and credential paths the way Claude Code does, and the backup root.
 - `claude_locks.py`: Claude Code's lock protocol. `locking.py`: cswap's own `FileLock`.
 - `process_detection.py`: finds running Claude Code instances. `spawn.py`: runs helper processes without `fork()`.

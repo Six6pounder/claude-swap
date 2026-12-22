@@ -661,3 +661,16 @@ class TestSecureStorageOverride:
         store = CredentialStore(_Host(tmp_path / "backups"))
         assert store._read_active_credentials().value == SECURE_PROFILE_CREDS
         assert seen == [keychain_service_name(str(secure))]
+
+
+def test_unavailable_protected_backup(temp_home):
+    host = _Host(temp_home)
+    host.platform = Platform.LINUX
+    store = CredentialStore(host)
+    path = store._backup_enc_path("1", "a@example.com")
+    path.write_bytes(b"cswap1:invalid:AAAA")
+    failed = []
+    assert store._read_account_credentials("1", "a@example.com", failed) == ""
+    assert failed == [True]
+    store._stash_entry_path("1").write_bytes(path.read_bytes())
+    assert store._read_unclaimed_credential("1") == ("", True)

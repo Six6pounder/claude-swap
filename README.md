@@ -278,6 +278,8 @@ The original flag spellings (`cswap --switch`, `cswap --list`, ...) keep working
 
 Session-mode profiles (`cswap run`) live under the backup directory in `sessions/`. Claude Desktop windows (`cswap desktop`) keep their data in `desktop/`. Tool preferences (`settings.json`) and auto-switch state (`autoswitch_state.json` — cooldown and quarantined accounts; delete it to reset) live in the backup directory root.
 
+Run `cswap protect` to [encrypt credential backups](SECURITY.md#backup-protection) on Linux or Windows.
+
 On Linux/WSL, set `XDG_DATA_HOME` to override the default location.
 
 The log file, `claude-swap.log`, is in the backup directory too. Add `--debug` to a command (`cswap list --debug`) to record debug detail and print it to the terminal.
@@ -357,7 +359,7 @@ cswap import backup.cswap                    # Skips accounts that already exist
 cswap import backup.cswap --force            # Overwrite existing
 ```
 
-The export file is plaintext JSON and, by default, carries only each account's own login — machine-shared MCP/plugin OAuth tokens and the device token stay on the source machine (`--full` keeps everything, for same-PC backups). If you need encryption, pipe through your tool of choice (e.g. `cswap export - | gpg -c > backup.gpg`).
+The export file is plaintext JSON and, by default, carries only each account's own login — machine-shared MCP/plugin OAuth tokens and the device token stay on the source machine (`--full` keeps everything, for same-PC backups). Use `cswap export backup.asc --gpg` for a password-protected export.
 
 If an imported account is the one you're currently logged in as, activate the imported credentials with `cswap switch N --force` (a plain `switch` to the current account is a safe no-op and won't touch the import).
 

@@ -416,7 +416,7 @@ class TestCLI:
              patch("claude_swap.update_check.check_for_update", return_value=None):
             cli.main()
         export_fn.assert_called_once_with(
-            switcher_cls.return_value, "/tmp/x", account="2", full=False
+            switcher_cls.return_value, "/tmp/x", account="2", full=False, gpg=False
         )
 
     def test_full_flag_requires_export(self, capsys):
@@ -438,7 +438,7 @@ class TestCLI:
              patch("claude_swap.update_check.check_for_update", return_value=None):
             cli.main()
         export_fn.assert_called_once_with(
-            switcher_cls.return_value, "/tmp/x", account=None, full=True
+            switcher_cls.return_value, "/tmp/x", account=None, full=True, gpg=False
         )
 
     def test_import_dispatch_calls_transfer(self):
@@ -3369,3 +3369,12 @@ class TestPersonAtTerminal:
         args = cli.argparse.Namespace(json=False, menubar=False)
         with patch.object(sys.stdin, "isatty", side_effect=ValueError("closed")):
             assert cli._person_at_terminal(args) is False
+
+
+def test_protect_command(temp_home, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["cswap", "protect"])
+    with patch("claude_swap.protection.enable", return_value=0) as enable, \
+         patch("claude_swap.update_check.check_for_update", return_value=None), \
+         patch("os.geteuid", return_value=1000, create=True):
+        cli.main()
+    enable.assert_called_once_with(cli.paths.get_backup_root())

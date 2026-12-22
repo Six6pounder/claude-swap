@@ -17,7 +17,6 @@ orchestration would re-couple. The store owns only its two pieces of state:
 
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import os
@@ -27,7 +26,7 @@ import time
 from pathlib import Path
 from typing import NamedTuple, Protocol
 
-from claude_swap import macos_keychain
+from claude_swap import macos_keychain, protection
 from claude_swap.exceptions import (
     CredentialError,
     CredentialReadError,
@@ -1251,7 +1250,7 @@ class CredentialStore:
     def _uses_file_backup_backend(self) -> bool:
         """Whether per-account backup *writes* go to files vs. the Keychain.
 
-        Linux/WSL/Windows always use base64 ``.enc`` files under ``credentials_dir``
+        Linux/WSL/Windows use ``.enc`` files under ``credentials_dir``
         (Windows moved off the Credential Manager because it rejects entries over
         ~2,500 bytes, #45). macOS uses the Keychain while it's usable and falls back
         to ``.enc`` files when it isn't (headless/SSH/locked); UNKNOWN platforms have
@@ -1279,7 +1278,7 @@ class CredentialStore:
 
     # -- backup credential backends ---------------------------------------
     #
-    # Two backends for per-account backups: base64 ``.enc`` files under
+    # Two backends for per-account backups: ``.enc`` files under
     # ``credentials_dir`` and the macOS Keychain (``SECURITY_SERVICE``). On macOS
     # reads are ``.enc``-wins: an ``.enc`` (written while the Keychain was
     # unusable, or for a value too long for it, see ``_backup_fits_keychain``)
@@ -1440,13 +1439,13 @@ class CredentialStore:
             self._host._logger.warning(f"Failed to delete credentials from Keychain: {e}")
 
     def _write_backup_enc(self, account_num: str, email: str, credentials: str) -> None:
-        """Atomically write a per-account backup ``.enc`` (base64) file."""
+        """Atomically write a per-account backup ``.enc`` file."""
         self._atomic_b64_write(self._backup_enc_path(account_num, email), credentials)
 
     def _atomic_b64_write(self, target: Path, credentials: str) -> None:
-        """Atomically write a base64-encoded credential file (0600)."""
+        """Atomically write a possibly encrypted credential file (0600)."""
         self._host.credentials_dir.mkdir(parents=True, exist_ok=True)
-        encoded = base64.b64encode(credentials.encode("utf-8")).decode("utf-8")
+        encoded = protection.encode(target.parent, credentials)
         atomic_write_text(target, encoded)
 
     def _reconcile_enc_after_keychain_write(
@@ -1537,7 +1536,12 @@ class CredentialStore:
                     # validate=True: reject non-alphabet junk (e.g. "!!!!") instead
                     # of silently discarding it to empty bytes, which would let a
                     # corrupt .enc shadow a valid Keychain copy.
-                    decoded = base64.b64decode(encoded, validate=True).decode("utf-8")
+                    decoded = protection.decode(encoded)
+                except OSError:
+                    if failed is not None:
+                        failed.append(True)
+                    self._host._logger.warning("Protected backup unavailable")
+                    return ""
                 except Exception as e:
                     # Corrupt/garbled .enc → on macOS fall through to the Keychain
                     # copy (documented recovery) — content-level, not a read
@@ -1888,8 +1892,8 @@ class CredentialStore:
         prev_file = self._prev_backup_path(account_num, email)
         if prev_file.exists():
             try:
-                encoded = prev_file.read_text(encoding="utf-8").strip()
-                decoded = base64.b64decode(encoded, validate=True).decode("utf-8")
+                encoded = prev_file.read_bytes().strip()
+                decoded = protection.decode(encoded)
                 if decoded:
                     return decoded
             except Exception as e:
@@ -1911,7 +1915,7 @@ class CredentialStore:
     # attributed to someone other than the outgoing slot (invariant: never
     # overwrite the live store without preserving what was in it — the bytes
     # may be the only live copy of some account's refresh token). Entries are
-    # append-only base64 files with a JSON manifest carrying the
+    # append-only credential files with a JSON manifest carrying the
     # classification evidence; nothing consumes them automatically — recovery
     # is the documented `cswap login N`, and these files are
     # forensic material for maintainers.
@@ -2189,7 +2193,9 @@ class CredentialStore:
             )
             return "", True
         try:
-            return base64.b64decode(encoded, validate=True).decode("utf-8"), False
+            return protection.decode(encoded), False
+        except OSError:
+            return "", True
         except Exception as e:
             self._host._logger.warning(
                 f"Failed to decode unclaimed credential {entry_id}: {e}"

@@ -2354,3 +2354,21 @@ class TestImportUsage:
                 s, temp_home, _usage_document(_usage_row("alice@example.com"), bad)
             )
         assert not s._usage_store.path.exists()
+
+
+def test_gpg_export(temp_home):
+    src = _linux_switcher(temp_home)
+    _seed_account(src, 1, "alice@example.com")
+    path = temp_home / "backup.asc"
+    armor = b"-----BEGIN PGP MESSAGE-----\nexample\n-----END PGP MESSAGE-----"
+    with patch("claude_swap.transfer.shutil.which", return_value="gpg"), \
+         patch("claude_swap.transfer.subprocess.run") as run:
+        run.return_value.stdout = armor
+        export_accounts(src, str(path), gpg=True)
+        assert path.read_bytes().strip() == armor
+        assert "--symmetric" in run.call_args.args[0]
+        assert json.loads(run.call_args.kwargs["input"])["version"] == 1
+        run.side_effect = OSError()
+        with pytest.raises(TransferError):
+            export_accounts(src, str(path), gpg=True)
+        assert path.read_bytes().strip() == armor

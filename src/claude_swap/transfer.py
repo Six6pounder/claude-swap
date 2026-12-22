@@ -1,14 +1,15 @@
 """Export and import account data for claude-swap.
 
 Moves the OAuth credentials and config across machines via a portable
-JSON envelope. No encryption is built in — users compose their own
-(e.g. `cswap --export - | gpg -c > out.gpg`).
+JSON envelope. Optional symmetric encryption runs GnuPG before publication.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -180,6 +181,7 @@ def export_accounts(
     destination: str,
     account: str | None = None,
     full: bool = False,
+    gpg: bool = False,
 ) -> None:
     """Export accounts to a JSON file or stdout.
 
@@ -328,6 +330,21 @@ def export_accounts(
     }
 
     serialized = json.dumps(envelope, indent=2)
+    if gpg:
+        executable = shutil.which("gpg")
+        if not executable:
+            raise TransferError("Install GnuPG to use --gpg")
+        try:
+            result = subprocess.run(
+                [executable, "--no-options", "--armor", "--symmetric", "--output", "-"],
+                input=serialized.encode(), capture_output=True, check=True,
+            )
+            serialized = result.stdout.decode("ascii").strip()
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            raise TransferError("GnuPG encryption failed") from None
+        if not (serialized.startswith("-----BEGIN PGP MESSAGE-----")
+                and serialized.endswith("-----END PGP MESSAGE-----")):
+            raise TransferError("Missing GnuPG encrypted output")
 
     if destination == "-":
         sys.stdout.write(serialized)

@@ -72,6 +72,7 @@ _SUBCOMMAND_FLAGS = {
     "rm": "--remove-account",
     "disable": "--disable-account",
     "enable": "--enable-account",
+    "protect": "--protect",
     "export": "--export",
     "import": "--import",
     "import-usage": "--import-usage",
@@ -2111,7 +2112,8 @@ Commands:
   %(prog)s config [set KEY VALUE]     show or change settings (settings.json)
   %(prog)s unclaimed [--purge ID]     list or drop stashed credential entries
   %(prog)s tokens [--hours N]         tokens sent/received per prompt (this computer)
-  %(prog)s export <path>              export accounts
+  %(prog)s protect                    protect Linux or Windows backups
+  %(prog)s export <path> [--gpg]      export accounts
   %(prog)s import <path>              import accounts
   %(prog)s import-usage <path>        adopt usage another machine read (list --json)
   %(prog)s tui                        interactive dashboard (also: bare %(prog)s)
@@ -2369,6 +2371,8 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         action="store_true",
         help=argparse.SUPPRESS,
     )
+    group.add_argument("--protect", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--gpg", action="store_true", help="Encrypt an export with GnuPG")
     group.add_argument(
         "--export",
         metavar="PATH",
@@ -2432,6 +2436,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         or args.switch
         or args.status
         or args.purge
+        or args.protect
         or args.tui
         or args.watch
         or args.menubar
@@ -2516,6 +2521,8 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     if args.yes and not args.remove_account:
         parser.error("--yes can only be used with 'remove'")
 
+    if args.gpg and not args.export:
+        parser.error("--gpg requires export")
     if args.full and not args.export:
         parser.error("--full can only be used with 'export'")
 
@@ -2648,10 +2655,22 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
                 else:
                     if gone["was_loaded"] or gone["removed"]:
                         print("Removed the menu bar service, its app bundle and logs.")
+        elif args.protect:
+            from claude_swap import protection
+
+            try:
+                count = protection.enable(switcher.backup_dir)
+            except (OSError, ValueError):
+                raise ClaudeSwitchError(
+                    "Protection incomplete. Check permissions and backend, then retry cswap protect."
+                ) from None
+            print(f"Backup protection enabled. Migrated {count} file(s).")
         elif args.export:
             from claude_swap.transfer import export_accounts
 
-            export_accounts(switcher, args.export, account=args.account, full=args.full)
+            export_accounts(
+                switcher, args.export, account=args.account, full=args.full, gpg=args.gpg,
+            )
         elif args.import_:
             from claude_swap.transfer import import_accounts
 
