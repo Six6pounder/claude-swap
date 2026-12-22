@@ -11,6 +11,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
+from ssl import SSLContext
 
 import pytest
 
@@ -553,6 +554,35 @@ def _assert_blocked(router_url, port):
         assert b" 502 " in proxy._read_headers(client)
 
 
+def test_blocked_connect_stays_rejected_if_switch_finishes_during_headers(
+    tmp_path, monkeypatch
+):
+    sequence = tmp_path / "sequence.json"
+    sequence.write_text(json.dumps({"activeAccountNumber": 1, "accounts": {"1": {}}}))
+    marker = tmp_path / proxy._BLOCK
+    marker.write_text("switch")
+    reading = threading.Event()
+    read_headers = proxy._read_headers
+
+    def observe_read(sock):
+        reading.set()
+        return read_headers(sock)
+
+    monkeypatch.setattr(proxy, "_read_headers", observe_read)
+    target = _Target("direct")
+    router = proxy.ProxyServer(sequence_file=sequence)
+    router.start()
+    try:
+        with socket.create_connection(router._server.server_address, timeout=3) as client:
+            assert reading.wait(3)
+            marker.unlink()
+            client.sendall(f"CONNECT 127.0.0.1:{target.port} HTTP/1.1\r\n\r\n".encode())
+            assert b" 502 " in read_headers(client)
+    finally:
+        router.stop()
+        target.close()
+
+
 def test_failed_probe_drains_all_default_routers_and_resume_rechecks_login(
     temp_home, monkeypatch
 ):
@@ -672,7 +702,9 @@ def test_https_proxy_validates_certificate_and_tunnels(tmp_path, monkeypatch):
          "-config", str(config), "-out", str(cert), "-keyout", str(key)],
         capture_output=True, check=True,
     )
-    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    # Keep the test server on stdlib TLS even when CLI tests install
+    # truststore's client-side certificate verification into ssl.
+    server = SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server.load_cert_chain(cert, key)
 
     class SecureUpstream(_HttpUpstream):

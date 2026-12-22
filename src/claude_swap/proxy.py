@@ -238,7 +238,7 @@ def traffic_blocked(root: Path) -> bool:
 
 
 def _router_exited(pid: int) -> bool:
-    """Discard a stale registration only when the OS confirms the PID is gone."""
+    """Check for exit even when Windows still holds a handle to the process."""
     if sys.platform == "win32":
         import _winapi
 
@@ -419,13 +419,19 @@ class ProxyServer:
         # Count from admission through registration. A connection in the
         # upstream handshake must finish or fail before we acknowledge.
         with self._connections_lock:
-            if self._stopped.is_set() or (
+            blocked = self._stopped.is_set() or (
                 self._registration and _ticket(self._registration.parent) is not None
-            ):
-                raise ProxyError("Switch in progress")
-            self._opening.add(client)
+            )
+            if not blocked:
+                self._opening.add(client)
         try:
-            yield self.refresh_route()
+            # Keep a rejection final even if the switch finishes or the
+            # route becomes valid while the handler reads the headers.
+            route = None
+            if not blocked:
+                with contextlib.suppress(ProxyError):
+                    route = self.refresh_route()
+            yield route
         finally:
             with self._connections_lock:
                 self._opening.discard(client)
@@ -483,10 +489,8 @@ class ProxyServer:
             return route
 
     def _monitor(self) -> None:
-        from claude_swap.process_detection import is_pid_alive
-
         while not self._stopped.wait(_ROUTE_POLL_S):
-            if self.parent_pid is not None and not is_pid_alive(self.parent_pid):
+            if self.parent_pid is not None and _router_exited(self.parent_pid):
                 self.stop()
                 return
             with contextlib.suppress(ProxyError):
@@ -524,7 +528,11 @@ class _ConnectHandler(socketserver.BaseRequestHandler):
         try:
             client.settimeout(_CONNECT_TIMEOUT_S)
             with self.server.owner.opening(client) as route:
+                # Closing with unread CONNECT data can reset the socket on
+                # Windows before the client receives the 502 response.
                 request = _read_headers(client)
+                if route is None:
+                    raise ProxyError("Account route unavailable")
                 host, port = _connect_target(request)
                 if self.server.owner.refresh_route() != route:
                     raise ProxyError("Route changed during CONNECT")
