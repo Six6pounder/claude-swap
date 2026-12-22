@@ -1408,10 +1408,31 @@ class ClaudeAccountSwitcher:
             raise network_proxy.ProxyError("Cannot determine the account route")
         return network_proxy.record_proxy(record) or ""
 
+    def resume_proxy_traffic(self) -> None:
+        """Recheck the recorded route and live login without changing either."""
+        if not network_proxy.traffic_blocked(self.backup_dir):
+            return
+        data = self._get_sequence_data() or {}
+        slot = str(data.get("activeAccountNumber"))
+        record = data.get("accounts", {}).get(slot)
+        if not record:
+            raise network_proxy.ProxyError("No recorded account. Switch to a managed account.")
+        barrier = network_proxy.SwitchBarrier(self.backup_dir, slot, data)
+        barrier.prepare(self.lock_file)
+        with (
+            FileLock(self.lock_file), claude_credentials_lock(), claude_config_lock(),
+            barrier.commit(self._get_sequence_data() or {}),
+        ):
+            live = self._read_credentials()
+            if not live or not self._live_login_is_slots(
+                live, slot, record["email"], record.get("organizationUuid", "") or ""
+            ):
+                raise network_proxy.ProxyError("Cannot confirm live login. Traffic remains blocked.")
+
     def has_account_proxies(self) -> bool:
         """Whether any slot needs a managed router for a default-login launch."""
         data = self._get_sequence_data() or {}
-        return any(
+        return network_proxy.traffic_blocked(self.backup_dir) or any(
             isinstance(record, dict) and "proxy" in record
             for record in data.get("accounts", {}).values()
         )
@@ -9449,8 +9470,12 @@ class ClaudeAccountSwitcher:
         # ~/.claude.json.lock likewise keeps the oauthAccount splice from
         # interleaving with Claude Code's own config writes. Everything under
         # here is local I/O — no network while locks are held.
-        with FileLock(self.lock_file), claude_credentials_lock(), claude_config_lock():
-            data = self._get_sequence_data()
+        barrier = network_proxy.SwitchBarrier(self.backup_dir, target_account, pre_data)
+        barrier.prepare(self.lock_file)
+        with (
+            FileLock(self.lock_file), claude_credentials_lock(), claude_config_lock(),
+            barrier.commit(self._get_sequence_data()) as data,
+        ):
             active_account = data.get("activeAccountNumber")
             current_account = str(active_account) if active_account is not None else None
             target_email = data["accounts"][target_account]["email"]

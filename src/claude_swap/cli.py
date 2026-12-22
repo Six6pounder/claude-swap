@@ -1256,13 +1256,13 @@ def _priority_command(argv: list[str]) -> None:
 
 
 def _proxy_command(argv: list[str]) -> None:
-    """Set, clear, or list per-account HTTP/SOCKS5 egress proxies."""
+    """Set, clear, or list per-account HTTP/HTTPS/SOCKS5 egress proxies."""
     from claude_swap.proxy import display_proxy_url
 
     parser = argparse.ArgumentParser(
         prog="cswap proxy",
         description=(
-            "Assign an HTTP or SOCKS5 proxy to an account. Launches through "
+            "Assign an HTTP, HTTPS or SOCKS5 proxy to an account. Launches through "
             "`cswap run` use the assigned route; a default-account launch "
             "follows manual and automatic account switches."
         ),
@@ -1278,11 +1278,14 @@ Examples:
     parser.add_argument("account", nargs="?", metavar="NUM|EMAIL|ALIAS")
     parser.add_argument("proxy_url", nargs="?", metavar="URL")
     parser.add_argument("--prompt", action="store_true", help="Read the URL without echo")
+    parser.add_argument("--resume", action="store_true", help="Verify and resume blocked default traffic")
     parser.add_argument(
         "--unset", action="store_true", help="Use the ordinary network route"
     )
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args(argv)
+    if args.resume and (args.account or args.prompt or args.unset):
+        parser.error("--resume takes no account or other route option")
     if args.prompt:
         import getpass
         import warnings
@@ -1305,6 +1308,10 @@ Examples:
     try:
         switcher = ClaudeAccountSwitcher(debug=args.debug)
         _guard_root(switcher)
+        if args.resume:
+            switcher.resume_proxy_traffic()
+            print("Default proxy traffic is unblocked.")
+            return
         if args.account is None:
             rows = switcher.list_account_proxies()
             if not rows:

@@ -1,10 +1,10 @@
 # Per-account proxies
 
-Assign each Claude account its own HTTP or SOCKS5 egress proxy:
+Assign each Claude account its own HTTP, HTTPS or SOCKS5 egress proxy:
 
 ```bash
 cswap proxy 1 --unset               # direct while slot 2 uses a proxy
-cswap proxy 2 http://proxy.example:3128
+cswap proxy 2 https://proxy.example:443
 cswap proxy 3 socks5://proxy.example:1080
 cswap proxy                         # list routes; passwords are redacted
 cswap proxy 2 --prompt              # enter an authenticated URL privately
@@ -15,7 +15,9 @@ authenticated URL. Use `--prompt` to keep credentials out of shell history
 and process arguments. Enter the complete URL at the hidden prompt. Percent-encode
 reserved characters in the username and password. A proxy operator can see the
 target host. HTTP and SOCKS5 authentication do not encrypt the hop to the proxy.
-Use a trusted network or a secure tunnel.
+Use a trusted network or a secure tunnel. For a TLS-enabled proxy use
+`https://`. The client checks the certificate and hostname before sending
+proxy credentials. A failed TLS handshake stops the connection.
 
 Start Claude with `cswap run` after assigning or changing a proxy:
 
@@ -36,14 +38,38 @@ proxy. Automatic or manual switching of the default login does not reroute it.
 When the requested account is already the default login, `cswap run` launches
 plain Claude on that login. Its router follows `activeAccountNumber` in
 `sequence.json`, so both `cswap switch` and `cswap auto` change its upstream to
-the newly active account. The router closes old tunnels after a route change;
-Claude reconnects through the new route. An in-flight request on an old tunnel
-can be interrupted by this reconnect. New tunnels recheck the route immediately.
-Existing tunnels are checked every 250 ms, so a switch is not an atomic network
-boundary. For strict separation use separate sessions and avoid changing
-the default login while it is in use. A disagreement between the recorded
-and live slot at launch stops a managed default session. After external
-login changes restart with the intended account selected.
+the newly active account. A disagreement between the recorded and live slot
+at launch stops a managed default session. After external login changes
+restart with the intended account selected.
+
+## Switching and recovery
+
+Restart all `cswap run` sessions after upgrading or assigning the first proxy.
+Only default routers started with this version implement the switch barrier.
+The barrier runs automatically when the store has a proxy assignment.
+
+1. Default routers refuse new CONNECT requests, close active tunnels and
+   drain pending handshakes. The switch waits up to 20 seconds for all
+   registered routers to acknowledge. In-flight requests can be interrupted.
+2. Before changing the live login, cswap tests the target proxy by asking for
+   a tunnel to `api.anthropic.com:443`. It closes the tunnel without sending
+   a Claude token. A direct target requires no proxy check.
+3. The switch rechecks the target and the switch ticket, then changes the
+   login. Traffic resumes on the new route after a successful switch.
+
+A timeout or failed proxy check leaves the login unchanged and default
+traffic blocked. A failed write or interrupted switch also leaves the block
+in place, even after restarting the router. Check the active account and
+proxy settings. Retry the switch or run `cswap proxy --resume` to recheck
+the recorded account's route and live login without switching. Selecting
+the already active account can be a no-op. Do not delete the marker manually.
+
+The check establishes proxy reachability at that moment. It does not measure
+the public IP or inspect which credential a client holds in memory. The block
+applies to managed default HTTPS tunnels only. Independent session profiles,
+cswap's account-specific requests and clients that ignore `HTTPS_PROXY` are
+outside it. For strict separation use separate sessions and avoid changing
+the default login while it is in use.
 
 Bare `cswap run` on the default login follows switches the same way. An account
 without a proxy uses a direct route while another account's proxy is active.
@@ -66,7 +92,8 @@ are outside this policy.
 
 ## URL and storage rules
 
-- `http://` upstreams use HTTP CONNECT. `socks5://` and `socks5h://` upstreams
+- `http://` and `https://` use CONNECT (default ports 80 and 443).
+  `socks5://` and `socks5h://` upstreams
   use SOCKS5 with remote DNS. Username/password authentication is supported.
 - Only HTTPS is placed through the managed router for Claude. The router is a
   CONNECT tunnel, not a TLS-intercepting proxy.

@@ -24,7 +24,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 - `switcher.py`: `ClaudeAccountSwitcher`. Slots, add, remove, switch, swap, move, usage collection and the token refresh gate. See the map below.
 - `autoswitch.py`: `AutoSwitchEngine`. Decides when to switch and reports through typed events; it never prints. `lines.py` holds the per-window switch lines.
 - `session.py`: `SessionManager`, behind `cswap run`. `mappings.py` maps a directory to an account.
-- `proxy.py`: per-account HTTP/SOCKS5 upstreams, the loopback CONNECT router, and the request context used by `oauth.py`. `session.py` starts detached routers; `switcher.py` owns their account assignments.
+- `proxy.py`: per-account HTTP/HTTPS/SOCKS5 upstreams, the loopback CONNECT router, and the request context used by `oauth.py`. `session.py` starts detached routers; `switcher.py` owns their account assignments.
 - `signin.py`: runs Claude Code's own sign-in in a scratch profile for `cswap login` and returns what it stored.
 - `desktop.py`: behind `cswap desktop`. Starts a copy of the Claude Desktop app per account on a data folder of its own and finds the running ones.
 - `usage_store.py`: `UsageStore`, the per-account usage table. `poll_policy.py` holds every polling number. `snapshot_source.py` is the read path for dashboards.
@@ -117,7 +117,9 @@ Read next: the module docstring of `session.py`.
 
 `cswap proxy` stores an upstream URL on the slot. URLs containing user information are sealed by `protection.py`. A launch through `cswap run` that needs managed routing starts a detached loopback CONNECT server from `proxy.py` and puts its URL in Claude's `HTTPS_PROXY`. An isolated session reads its own slot at launch and keeps that route; a default-login launch reads `activeAccountNumber` after every switch. A changed route closes established tunnels so reconnects cannot keep the old account's egress. The router watches the Claude process id and exits with it.
 
-`oauth.py` reads the current account's upstream from a context variable. `switcher.py` binds that context around each usage worker and the refresh gate, and `signin.py` starts an in-process loopback router for a stored account's re-login. `ProxyHandler` targets that loopback URL, which gives urllib the same HTTP and SOCKS5 support as a Claude launch.
+`oauth.py` reads the current account's upstream from a context variable. `switcher.py` binds that context around each usage worker and the refresh gate, and `signin.py` starts an in-process loopback router for a stored account's re-login. `ProxyHandler` targets that loopback URL, which gives urllib the same HTTP, HTTPS and SOCKS5 support as a Claude launch.
+
+Before changing the login, `_perform_switch` asks `proxy.SwitchBarrier` to block default routers. It publishes a ticket in `.proxy-blocked` under the cswap lock, releases the lock, waits for each router's `.proxy-router-*.ack` and probes the destination proxy. Under the normal switch locks it checks the ticket and target again and removes the marker only on success. `resume_proxy_traffic` uses the same protocol to verify the current login after an interruption.
 
 Read next: the module docstring of `proxy.py` and [proxy.md](proxy.md).
 

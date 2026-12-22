@@ -164,6 +164,7 @@ def _request(client: socket.socket, port: int) -> bytes:
 @pytest.mark.parametrize(
     "value, expected",
     [
+        ("https://proxy.test", "https://proxy.test"),
         ("HTTP://proxy.test:3128/", "http://proxy.test:3128"),
         ("socks5://proxy.test", "socks5://proxy.test"),
         ("socks5h://user:pass@proxy.test:1080", "socks5h://user:pass@proxy.test:1080"),
@@ -175,7 +176,7 @@ def test_normalize_proxy_url(value, expected):
 
 @pytest.mark.parametrize(
     "value",
-    [None, "", "https://proxy.test", "proxy.test:3128", "http:///x", "http://x:bad"],
+    [None, "", "ftp://proxy.test", "proxy.test:3128", "http:///x", "http://x:bad"],
 )
 def test_normalize_proxy_url_rejects_bad_values(value):
     with pytest.raises(ValueError):
@@ -241,7 +242,7 @@ class TestProxyStore(PolicyStoreBase):
         switcher = self._fleet(temp_home)
         before = switcher.sequence_file.read_bytes()
         with pytest.raises(ValueError):
-            switcher.set_account_proxy("2", "https://proxy.test")
+            switcher.set_account_proxy("2", "ftp://proxy.test")
         assert switcher.sequence_file.read_bytes() == before
 
     def test_setting_survives_relogin_record_rebuild(self, temp_home):
@@ -458,7 +459,7 @@ def test_direct_then_proxy_then_direct_without_poll_delay(temp_home):
             switcher.switch_to(str(slot), json_output=True)
             with _open_tunnel(router.url, direct.port) as client:
                 assert _request(client, direct.port).endswith(expected)
-        assert upstream.targets == [f"127.0.0.1:{direct.port}"]
+        assert upstream.targets == ["api.anthropic.com:443", f"127.0.0.1:{direct.port}"]
     finally:
         router.stop()
         upstream.close()
@@ -543,3 +544,182 @@ def test_prompt_sets_proxy_without_echo(temp_home, monkeypatch, capsys):
     output = capsys.readouterr()
     assert "hidden" not in output.out + output.err
     assert switcher._get_sequence_data()["accounts"]["2"]["proxy"] == "cswap1:prompt"
+
+
+def _assert_blocked(router_url, port):
+    parsed = proxy.urllib.parse.urlsplit(router_url)
+    with socket.create_connection((parsed.hostname, parsed.port), timeout=3) as client:
+        client.sendall(f"CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n".encode())
+        assert b" 502 " in proxy._read_headers(client)
+
+
+def test_failed_probe_drains_all_default_routers_and_resume_rechecks_login(
+    temp_home, monkeypatch
+):
+    switcher = PolicyStoreBase()._fleet(temp_home)
+    switcher.switch_to("1", json_output=True)
+    target = _Target("direct")
+    routers = [proxy.ProxyServer(sequence_file=switcher.sequence_file) for _ in range(2)]
+    for router in routers:
+        router.start()
+    try:
+        with socket.socket() as refused:
+            refused.bind(("127.0.0.1", 0))
+            switcher.set_account_proxy("2", f"http://127.0.0.1:{refused.getsockname()[1]}")
+            clients = [_open_tunnel(router.url, target.port) for router in routers]
+            with pytest.raises(proxy.ProxyError, match="check failed"):
+                switcher.switch_to("2", json_output=True)
+        for client in clients:
+            with client:
+                try:
+                    assert client.recv(1) == b""
+                except ConnectionResetError:
+                    pass
+        assert switcher.current_account_number() == "1"
+        for router in routers:
+            _assert_blocked(router.url, target.port)
+        with monkeypatch.context() as m:
+            m.setattr(switcher, "_read_credentials", lambda: "")
+            with pytest.raises(proxy.ProxyError, match="confirm live"):
+                switcher.resume_proxy_traffic()
+        assert proxy.traffic_blocked(switcher.backup_dir)
+        monkeypatch.setattr("os.geteuid", lambda: 1000, raising=False)
+        _proxy_command(["--resume"])
+        for router in routers:
+            with _open_tunnel(router.url, target.port) as client:
+                assert _request(client, target.port).endswith(b"direct")
+    finally:
+        for router in routers:
+            router.stop()
+        target.close()
+
+
+def test_detached_router_is_blocked_before_credential_write(temp_home, monkeypatch):
+    switcher = PolicyStoreBase()._fleet(temp_home)
+    switcher.switch_to("1", json_output=True)
+    target = _Target("verified")
+    upstream = _HttpUpstream(target)
+    switcher.set_account_proxy("2", f"http://127.0.0.1:{upstream.port}")
+    owner = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        url = proxy.start_detached_proxy(switcher.sequence_file, None, owner.pid)
+        original = switcher._write_credentials
+        observations = []
+
+        def write(*args, **kwargs):
+            observations.append(proxy.traffic_blocked(switcher.backup_dir))
+            _assert_blocked(url, target.port)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(switcher, "_write_credentials", write)
+        switcher.switch_to("2", json_output=True)
+        assert observations == [True]
+        with _open_tunnel(url, target.port) as client:
+            assert _request(client, target.port).endswith(b"verified")
+        assert upstream.targets == ["api.anthropic.com:443", f"127.0.0.1:{target.port}"]
+    finally:
+        owner.terminate()
+        owner.wait(timeout=5)
+        upstream.close()
+        target.close()
+
+
+def test_router_timeout_and_stale_probe_leave_block(temp_home, monkeypatch):
+    import os
+
+    switcher = PolicyStoreBase()._fleet(temp_home)
+    switcher.set_account_proxy("2", "http://proxy.test")
+    root = switcher.backup_dir
+    stale = root / f".proxy-router-{os.getpid()}-waiting.ack"
+    stale.write_text("")
+    monkeypatch.setattr(proxy, "_DRAIN_TIMEOUT_S", 0)
+    with pytest.raises(proxy.ProxyError, match="confirm shutdown"):
+        switcher.switch_to("1", json_output=True)
+    assert proxy.traffic_blocked(root)
+    stale.unlink()
+    first = proxy.SwitchBarrier(root, "1", switcher._get_sequence_data())
+    second = proxy.SwitchBarrier(root, "1", switcher._get_sequence_data())
+    first.prepare(switcher.lock_file)
+    second.prepare(switcher.lock_file)
+    with pytest.raises(proxy.ProxyError, match="changed"):
+        with first.commit(switcher._get_sequence_data()):
+            pytest.fail("stale ticket accepted")
+    assert proxy._ticket(root) == second.ticket
+    with pytest.raises(RuntimeError):
+        with second.commit(switcher._get_sequence_data()):
+            raise RuntimeError("interrupted mutation")
+    assert proxy.traffic_blocked(root)
+
+
+def test_https_proxy_validates_certificate_and_tunnels(tmp_path, monkeypatch):
+    import shutil
+    import ssl
+
+    openssl = shutil.which("openssl")
+    if not openssl:
+        pytest.skip("OpenSSL command unavailable")
+    cert = tmp_path / "cert.pem"
+    key = tmp_path / "key.pem"
+    config = tmp_path / "cert.conf"
+    config.write_text(
+        "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n"
+        "[dn]\nCN=localhost\n[ext]\nsubjectAltName=IP:127.0.0.1\n"
+        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,digitalSignature,keyEncipherment\n"
+        "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n"
+    )
+    subprocess.run(
+        [openssl, "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
+         "-config", str(config), "-out", str(cert), "-keyout", str(key)],
+        capture_output=True, check=True,
+    )
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(cert, key)
+
+    class SecureUpstream(_HttpUpstream):
+        def handle(self, client):
+            try:
+                super().handle(server.wrap_socket(client, server_side=True))
+            except ssl.SSLError:
+                client.close()
+
+    target = _Target("through TLS")
+    upstream = SecureUpstream(target)
+    url = f"https://user:example@127.0.0.1:{upstream.port}"
+    router = proxy.ProxyServer(proxy_url=url)
+    router.start()
+    try:
+        with pytest.raises(ssl.SSLCertVerificationError):
+            proxy._open_upstream(url, "localhost", 443)
+        assert not upstream.authorizations
+        trusted = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        trusted.load_verify_locations(cafile=str(cert))
+        monkeypatch.setattr(ssl, "create_default_context", lambda: trusted)
+        with _open_tunnel(router.url, target.port) as client:
+            assert _request(client, target.port).endswith(b"through TLS")
+        assert len(upstream.authorizations) == 1
+    finally:
+        router.stop()
+        upstream.close()
+        target.close()
+
+
+def test_switch_closes_incomplete_connect_before_acknowledgement(temp_home):
+    switcher = PolicyStoreBase()._fleet(temp_home)
+    switcher.set_account_proxy("2", "http://proxy.test")
+    router = proxy.ProxyServer(sequence_file=switcher.sequence_file)
+    router.start()
+    try:
+        with socket.create_connection(router._server.server_address, timeout=3) as client:
+            client.sendall(b"CONNECT 127.0.0.1:443 HTTP/1.1\r\n")
+            deadline = time.monotonic() + 3
+            while not router._opening and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert router._opening
+            switcher.switch_to("1", json_output=True)
+            assert not router._opening
+            try:
+                assert client.recv(1) == b""
+            except ConnectionResetError:
+                pass
+    finally:
+        router.stop()

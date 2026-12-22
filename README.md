@@ -238,9 +238,10 @@ cswap threshold                 # Show the global default and every per-account 
 cswap priority 2 100            # Use account 2 before lower tiers (priority-consume-first strategy)
 cswap priority 2 --unset        # Return account 2 to tier 0
 cswap priority                  # Show every account's tier
-cswap proxy 2 socks5://host:1080  # Route account 2 through its own proxy
+cswap proxy 2 https://host:443  # Route account 2 through a TLS-enabled proxy
 cswap proxy 2 --unset           # Return account 2 to a direct route
 cswap proxy                     # List account routes (passwords redacted)
+cswap proxy --resume            # Verify the current login and unblock after a failed switch
 cswap alias 2 dev               # Give an account a short alias (usable anywhere NUM|EMAIL is)
 cswap alias 2 --unset           # Remove an account's alias
 cswap alias                     # List all aliases
