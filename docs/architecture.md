@@ -25,6 +25,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 - `autoswitch.py`: `AutoSwitchEngine`. Decides when to switch and reports through typed events; it never prints. `lines.py` holds the per-window switch lines.
 - `session.py`: `SessionManager`, behind `cswap run`. `mappings.py` maps a directory to an account.
 - `proxy.py`: per-account HTTP/HTTPS/SOCKS5 upstreams, the loopback CONNECT router, and the request context used by `oauth.py`. `session.py` starts detached routers; `switcher.py` owns their account assignments.
+- `docker_runtime.py`: starts fixed-route Linux containers and owns the host HTTPS and MCP handlers. `docker_bridge.py` carries streams over the attached container pipes and runs the guest listeners. See [Docker and MCP](docker.md).
 - `signin.py`: runs Claude Code's own sign-in in a scratch profile for `cswap login` and returns what it stored.
 - `desktop.py`: behind `cswap desktop`. Starts a copy of the Claude Desktop app per account on a data folder of its own and finds the running ones.
 - `usage_store.py`: `UsageStore`, the per-account usage table. `poll_policy.py` holds every polling number. `snapshot_source.py` is the read path for dashboards.
@@ -57,13 +58,14 @@ It is one class of about 8,000 lines. The methods sit in roughly this order:
 
 ## State on disk
 
-Everything lives under the backup root (its location per platform is in the [README](../README.md#data-locations)).
+Container logins live in independent engine volumes. Native state lives under the backup root (its location per platform is in the [README](../README.md#data-locations)).
 
 | Path | Owner | Holds |
 |---|---|---|
 | `sequence.json` | `switcher.py` | The slots, each slot's identity, alias, policy and proxy, and which slot is active |
 | `configs/`, `credentials/` (Keychain on macOS) | `switcher.py` through `CredentialStore` | Each slot's backed-up config and credential |
 | `cache/usage.json` | `usage_store.py` | Last good usage reading and fetch state per account |
+| `docker-mcp.json` | `docker_runtime.py` | User-registered local stdio server commands |
 | `settings.json` | `settings.py` | User preferences |
 | `autoswitch_state.json` | `autoswitch.py` | Cooldown and quarantined accounts |
 | `mappings.json` | `mappings.py` | Directory to account |

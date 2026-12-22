@@ -7,6 +7,7 @@ import contextlib
 import json
 import math
 import os
+import subprocess
 import sys
 from datetime import datetime, timezone
 
@@ -1255,6 +1256,48 @@ def _priority_command(argv: list[str]) -> None:
         sys.exit(130)
 
 
+def _docker_command(argv: list[str]) -> None:
+    """Launch a fixed-route account in a Linux container."""
+    from claude_swap import docker_runtime
+
+    parser = argparse.ArgumentParser(prog="cswap docker")
+    parser.add_argument("--engine", choices=("docker", "podman"), default="docker")
+    actions = parser.add_subparsers(dest="action", required=True)
+    actions.add_parser("init", help="Build the agent image")
+    actions.add_parser("status", help="List running agent containers")
+    for action in ("login", "run", "stop"):
+        command = actions.add_parser(action)
+        command.add_argument("account")
+        command.set_defaults(mcp=[])
+        if action != "stop":
+            command.add_argument("--require-proxy", action="store_true")
+        if action == "run":
+            command.add_argument("--mcp", action="append", metavar="NAME")
+            command.add_argument("--workspace", default=".", metavar="DIR")
+            command.add_argument("--write", action="store_true", help="Allow project edits")
+            command.add_argument(
+                "--selinux-shared", action="store_true",
+                help="Relabel a dedicated Linux project recursively for shared container access",
+            )
+    split = argv.index("--") if "--" in argv else len(argv)
+    args = parser.parse_args(argv[:split])
+    tail = argv[split + 1:]
+    if tail and args.action != "run":
+        parser.error("Claude arguments require run")
+    try:
+        switcher = ClaudeAccountSwitcher()
+        _guard_root(switcher)
+        sys.exit(docker_runtime.execute(switcher, args, tail))
+    except ClaudeSwitchError as exc:
+        error(f"Error: {exc}")
+        sys.exit(1)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        error("Container operation failed. Check the engine, workspace and account.")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
 def _proxy_command(argv: list[str]) -> None:
     """Set, clear, or list per-account HTTP/HTTPS/SOCKS5 egress proxies."""
     from claude_swap.proxy import display_proxy_url
@@ -2140,6 +2183,9 @@ def main() -> None:
     if argv and argv[0] == "priority":
         _priority_command(argv[1:])
         return
+    if argv and argv[0] == "docker":
+        _docker_command(argv[1:])
+        return
     if argv and argv[0] == "proxy":
         _proxy_command(argv[1:])
         return
@@ -2184,6 +2230,7 @@ Commands:
   %(prog)s threshold                  list the global default and overrides
   %(prog)s priority <num|email> <tier>  set priority (higher first; default 0)
   %(prog)s priority                   list account priorities
+  %(prog)s docker <action>            manage isolated Linux containers
   %(prog)s proxy <num|email> <url>    set an HTTP/SOCKS5 proxy for an account
   %(prog)s proxy <num|email> --unset  use the ordinary network route
   %(prog)s proxy                      list account proxies
