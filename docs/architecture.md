@@ -25,7 +25,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 - `autoswitch.py`: `AutoSwitchEngine`. Decides when to switch and reports through typed events; it never prints. `lines.py` holds the per-window switch lines.
 - `session.py`: `SessionManager`, behind `cswap run`. `mappings.py` maps a directory to an account.
 - `proxy.py`: per-account HTTP/HTTPS/SOCKS5 upstreams, the loopback CONNECT router, and the request context used by `oauth.py`. `session.py` starts detached routers; `switcher.py` owns their account assignments.
-- `docker_runtime.py`: starts fixed-route Linux containers and owns the host HTTPS and MCP handlers. `docker_bridge.py` carries streams over the attached container pipes and runs the guest listeners. See [Docker and MCP](docker.md).
+- `docker_runtime.py`: starts Linux containers, installs the optional shared VPN firewall and owns the host HTTPS and MCP handlers. `docker_bridge.py` carries streams over the attached container pipes and runs the guest listeners. See [Docker and MCP](docker.md).
 - `signin.py`: runs Claude Code's own sign-in in a scratch profile for `cswap login` and returns what it stored.
 - `desktop.py`: behind `cswap desktop`. Starts a copy of the Claude Desktop app per account on a data folder of its own and finds the running ones.
 - `usage_store.py`: `UsageStore`, the per-account usage table. `poll_policy.py` holds every polling number. `snapshot_source.py` is the read path for dashboards.

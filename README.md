@@ -148,7 +148,7 @@ The exact rules (margins, landing, polling cadence, tier handling) are in [docs/
 
 Assign a [per-account proxy](docs/proxy.md) with `cswap proxy 2 socks5://proxy.example:1080`, then launch with `cswap run 2`. For authenticated proxies use `cswap protect` and `cswap proxy 2 --prompt`.
 
-For a [Linux container with local MCP tools](docs/docker.md), run `cswap docker init`, `cswap docker login 2`, then `cswap docker run 2 --mcp unreal` after registering the server.
+For a [Linux container with local MCP tools](docs/docker.md), run `cswap docker init`, `cswap docker login 2`, then `cswap docker run 2 --mcp unreal` after registering the server. Add [`--network-container NAME`](docs/docker.md#dedicated-vpn-container) to login and run for a dedicated VPN.
 
 ### Run multiple accounts at the same time (session mode)
 

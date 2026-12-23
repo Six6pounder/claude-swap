@@ -1270,7 +1270,12 @@ def _docker_command(argv: list[str]) -> None:
         command.add_argument("account")
         command.set_defaults(mcp=[])
         if action != "stop":
-            command.add_argument("--require-proxy", action="store_true")
+            routing = command.add_mutually_exclusive_group()
+            routing.add_argument("--require-proxy", action="store_true")
+            routing.add_argument("--network-container", metavar="NAME",
+                                 help="Share a dedicated VPN container's network")
+            command.add_argument("--vpn-interface", metavar="IFACE",
+                                 help="Only allow guest egress here (default tailscale0)")
         if action == "run":
             command.add_argument("--mcp", action="append", metavar="NAME")
             command.add_argument("--workspace", default=".", metavar="DIR")

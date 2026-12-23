@@ -41,6 +41,58 @@ Each container keeps its launch route. Start a second account in another
 terminal. Native account switches, proxy edits and automatic switching do
 not retarget a running container. Restart the container to change its proxy.
 
+## Dedicated VPN container
+
+To route Claude and its child processes through a VPN, use a dedicated,
+trusted Linux gateway per account. Rebuild the agent with `cswap docker init`.
+For example, with an approved [Tailscale exit node](https://tailscale.com/kb/1103/exit-nodes),
+replace the example address and choose a DNS resolver reachable over the tunnel.
+Run the following on a Docker host with TUN and nftables support. Supply
+a single-use Tailscale auth key in the host environment as `TS_AUTHKEY`.
+Anyone with engine access can inspect the gateway environment.
+
+```bash
+docker run -d --name tailscale-claude-2 --network bridge --dns 1.1.1.1 \
+  --device /dev/net/tun --cap-add NET_ADMIN \
+  -v tailscale-claude-2-state:/var/lib/tailscale \
+  -e TS_STATE_DIR=/var/lib/tailscale -e TS_USERSPACE=false \
+  -e TS_AUTHKEY -e TS_AUTH_ONCE=true \
+  -e TS_EXTRA_ARGS="--accept-dns=false --exit-node=100.x.y.z" \
+  tailscale/tailscale:latest
+docker exec tailscale-claude-2 tailscale status
+cswap docker login 2 --network-container tailscale-claude-2
+cswap docker run 2 --network-container tailscale-claude-2
+```
+
+Complete Tailscale authentication before launching Claude. See the
+[Tailscale Docker settings](https://tailscale.com/kb/1282/docker) for unattended
+startup. Verify the selected exit node after restarting the gateway.
+The gateway and its state volume are managed separately from cswap.
+
+- Pass the flag on **every** login and run. It conflicts with an assigned slot
+  proxy and `--require-proxy`. Native cswap requests, the login browser and
+  host MCP processes retain their own routes.
+- The guest shares the gateway's network, including loopback. The HTTPS
+  allowlist is disabled. A temporary helper with NET_ADMIN installs an IPv4
+  and IPv6 nftables filter in the shared namespace. UID 1000 can send only
+  through `tailscale0` and the selected local MCP ports. For another VPN,
+  specify its tunnel device with `--vpn-interface wg0` on both commands.
+  DNS must also use the tunnel. A loopback DNS stub such as 127.0.0.11
+  will be blocked.
+- Use a gateway that reserves UID 1000 and the `inet cswap` table for this
+  guest. Keep other workloads out of the namespace, as they could reach
+  the MCP ports. The filter remains until the namespace is destroyed.
+  A privileged gateway can change these rules. With rootless Podman the
+  shared mode uses the default UID mapping, so verify project and volume
+  permissions before switching modes.
+- Startup checks the interface and a blocked loopback datagram. It cannot
+  verify the VPN peer or public IP. From another terminal, substitute the
+  agent name printed by cswap below and compare with the expected exit IP.
+
+```bash
+docker exec AGENT_NAME python3 -c 'import urllib.request as u; print(u.urlopen("https://api.ipify.org", timeout=10).read().decode())'
+```
+
 ## Unreal Engine or another local stdio server
 
 Install the plugin in the editor and verify its companion MCP server on the
@@ -79,7 +131,7 @@ actions. Any process in the guest can invoke a selected server.
 
 ## Network and data boundaries
 
-The guest uses `--network none`. Only loopback is configured. The host
+By default the guest uses `--network none`. Only loopback is configured. The host
 accepts HTTPS CONNECT on port 443 for `api.anthropic.com`, `claude.ai`,
 `claude.com`, `platform.claude.com` and `sso.claude.com` through the selected
 route. It checks the requested destination without inspecting TLS contents.

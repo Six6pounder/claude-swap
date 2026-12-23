@@ -1,9 +1,13 @@
 """One fixed-route Linux container per account, with a separate login volume.
 
-The agent has only loopback. A Python listener in the container forwards
+By default the agent has only loopback. A Python listener in the container forwards
 streams over the engine's attached pipes. Only the host opens the upstream
 proxy and starts explicitly selected local MCP servers. Never mount a slot
 or copy refresh tokens into a container.
+
+Shared networking replaces HTTPS forwarding with a dedicated VPN namespace.
+A short-lived helper installs an output filter there before any Claude exec.
+The gateway must preserve that filter and reserve UID 1000 for the guest.
 """
 
 from __future__ import annotations
@@ -24,7 +28,7 @@ from pathlib import Path
 from claude_swap import docker_bridge as bridge, paths, proxy
 from claude_swap.exceptions import ClaudeSwitchError
 
-IMAGE = "localhost/cswap-agent:2.1.355"
+IMAGE = "localhost/cswap-agent:2.1.355-net"
 _LABEL = "io.claude-swap.runtime"
 _ALLOWED = {
     "api.anthropic.com", "platform.claude.com", "claude.ai",
@@ -113,8 +117,8 @@ def _server(command):
     return serve
 
 
-def _services(root, route, names):
-    services = [lambda client: _https(client, route)]
+def _services(root, route, names, shared=False):
+    services = [] if shared else [lambda client: _https(client, route)]
     servers = {}
     if names:
         config = root / "docker-mcp.json"
@@ -127,7 +131,7 @@ def _services(root, route, names):
         for name in names:
             entry = registered.get(name) if isinstance(registered, dict) else None
             if (not isinstance(entry, dict) or not re.fullmatch(r"[a-zA-Z0-9_-]+", name)
-                    or name in servers or len(services) > 32):
+                    or name in servers or len(servers) >= 32):
                 raise ClaudeSwitchError("Unknown, duplicate or invalid MCP selection")
             exe = entry.get("command")
             args = entry.get("args", [])
@@ -165,23 +169,86 @@ def _workspace(directory, root, writable, relabel=False):
     return f"type=bind,src={path},dst=/workspace" + ("" if writable else ",readonly")
 
 
-def _launch_args(engine, name, count, workspace=None):
+def _gateway(engine, name, interface):
+    if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name)
+            or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}", interface)
+            or interface == "lo"):
+        raise ClaudeSwitchError("Invalid VPN container or interface")
+    result = subprocess.run(
+        [engine, "container", "inspect", "--format",
+         "{{.Id}} {{.State.Running}} {{.HostConfig.NetworkMode}}", name],
+        capture_output=True, text=True, timeout=15,
+    )
+    fields = result.stdout.split()
+    if (result.returncode or len(fields) != 3 or fields[1] != "true"
+            or not re.fullmatch("[0-9a-f]{64}", fields[0])
+            or fields[2] == "host" or fields[2].startswith(("container:", "ns:"))):
+        raise ClaudeSwitchError("Expected a running VPN container with its own network")
+    return fields[0]
+
+
+_CHECK_NETWORK = """
+import socket, sys
+socket.if_nametoindex(sys.argv[1])
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+    try:
+        probe.sendto(b"", ("127.0.0.1", 9))
+    except PermissionError:
+        pass
+    else:
+        sys.exit(1)
+"""
+
+
+def _guard_network(engine, name, interface, count):
+    # Keep the filter until the dedicated namespace disappears, even on a crash.
+    rules = [
+        "add table inet cswap",
+        "flush table inet cswap",
+        "add chain inet cswap output { type filter hook output priority 100; policy accept; }",
+    ]
+    prefix = "add rule inet cswap output meta skuid 1000"
+    if count:
+        ports = f"{bridge.BASE_PORT}-{bridge.BASE_PORT + count - 1}"
+        local = f'{prefix} oifname "lo" ip daddr 127.0.0.1'
+        rules.append(f"{local} tcp dport {ports} accept")
+        rules.append(f"{local} ct direction reply tcp sport {ports} accept")
+    rules.append(f'{prefix} oifname != "{interface}" reject')
+    result = subprocess.run([
+        engine, "run", "--rm", "-i", "--network", f"container:{name}",
+        "--pull=never", "--user", "0", "--cap-drop=ALL", "--cap-add=NET_ADMIN",
+        "--security-opt=no-new-privileges", "--read-only", IMAGE, "nft", "-f", "-",
+    ], input="\n".join(rules) + "\n", text=True, timeout=30)
+    if result.returncode:
+        raise ClaudeSwitchError("Cannot install VPN firewall. Check the gateway and rebuild with cswap docker init.")
+    check = subprocess.run([
+        engine, "exec", name, "python3", "-I", "-c",
+        _CHECK_NETWORK, interface,
+    ], capture_output=True, timeout=10)
+    if check.returncode:
+        raise ClaudeSwitchError("VPN interface or firewall unavailable in the shared network")
+
+
+def _launch_args(engine, name, count, workspace=None, gateway=None):
+    endpoint = "" if gateway else f"http://127.0.0.1:{bridge.BASE_PORT}"
     args = [
         engine, "run", "--rm", "-i", "--name", name, "--label", f"{_LABEL}={name}",
-        "--network", "none", "--log-driver=none",
+        "--network", f"container:{gateway}" if gateway else "none", "--log-driver=none",
         "--cap-drop=ALL", "--security-opt=no-new-privileges",
         "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev", "--pids-limit", "256",
         "--pull=never", "--user", "1000:1000",
         "--mount", f"type=volume,src={name}-home,dst=/home/agent",
-        "--env", f"HTTPS_PROXY=http://127.0.0.1:{bridge.BASE_PORT}",
-        "--env", f"https_proxy=http://127.0.0.1:{bridge.BASE_PORT}",
+        "--env", f"HTTPS_PROXY={endpoint}",
+        "--env", f"https_proxy={endpoint}",
         "--env", "NO_PROXY=localhost,127.0.0.1", "--env", "no_proxy=localhost,127.0.0.1",
         "--env", "HTTP_PROXY=", "--env", "http_proxy=", "--env", "BROWSER=true",
         "--env", "ALL_PROXY=", "--env", "all_proxy=",
         "--env", "DISABLE_AUTOUPDATER=1",
     ]
     if Path(engine).stem == "podman":
-        args += ["--userns=keep-id:uid=1000,gid=1000", "--http-proxy=false"]
+        args.append("--http-proxy=false")
+        if not gateway:
+            args.append("--userns=keep-id:uid=1000,gid=1000")
     if workspace:
         args += ["--mount" if workspace.startswith("type=bind,") else "--volume", workspace]
     source = Path(bridge.__file__).read_text(encoding="utf-8")
@@ -189,13 +256,15 @@ def _launch_args(engine, name, count, workspace=None):
 
 
 @contextlib.contextmanager
-def _container(engine, name, services, workspace=None):
-    args = _launch_args(engine, name, len(services), workspace)
+def _container(engine, name, services, workspace=None, gateway=None, interface="tailscale0"):
+    args = _launch_args(engine, name, len(services), workspace, gateway)
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         worker = None
         try:
             if proc.stdout.readline(16) != b"ready\n":
                 raise ClaudeSwitchError("Container startup failed. Check cswap docker init and status.")
+            if gateway:
+                _guard_network(engine, name, interface, len(services))
             link = bridge.Bridge(proc.stdout, proc.stdin, services)
             worker = bridge.background(link.run)
             yield
@@ -262,14 +331,23 @@ def execute(switcher, args, tail):
     route = proxy.record_proxy(record)
     if not route and args.require_proxy:
         raise ClaudeSwitchError("This account has no assigned proxy")
-    services, config = _services(switcher.backup_dir, route or None, args.mcp)
+    gateway = None
+    interface = args.vpn_interface if args.vpn_interface is not None else "tailscale0"
+    if args.network_container is not None:
+        if route:
+            raise ClaudeSwitchError("Shared networking conflicts with the assigned account proxy")
+        gateway = _gateway(engine, args.network_container, interface)
+    elif args.vpn_interface is not None:
+        raise ClaudeSwitchError("--vpn-interface requires --network-container")
+    services, config = _services(switcher.backup_dir, route or None, args.mcp, bool(gateway))
     workspace = None
     if args.action == "run":
         workspace = _workspace(
             args.workspace, switcher.backup_dir, args.write, args.selinux_shared
         )
-    print(f"{name} — {'proxy' if route else 'direct'}", file=sys.stderr)
-    with _container(engine, name, services, workspace):
+    mode = f"VPN {gateway[:12]} via {interface}" if gateway else ("proxy" if route else "direct")
+    print(f"{name} — {mode}", file=sys.stderr)
+    with _container(engine, name, services, workspace, gateway, interface):
         if args.action == "login":
             code = _exec(engine, name, ["auth", "login", "--email", email])
             if code:

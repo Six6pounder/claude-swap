@@ -197,3 +197,105 @@ open('/home/agent/marker', 'w').close()
         target.close()
         for name in names:
             subprocess.run([engine, "volume", "rm", name + "-home"], capture_output=True)
+
+
+def test_shared_launch_has_no_host_https_bridge(temp_home):
+    services, config = runtime._services(temp_home, None, [], shared=True)
+    assert services == []
+    args = runtime._launch_args("docker", "agent", 0, gateway="vpn")
+    assert args[args.index("--network") + 1] == "container:vpn"
+    assert "HTTPS_PROXY=" in args and "https_proxy=" in args
+    assert "--cap-drop=ALL" in args and "--cap-add=NET_ADMIN" not in args
+    (temp_home / "docker-mcp.json").write_text(json.dumps({
+        "mcpServers": {"test": {"command": sys.executable}}
+    }))
+    services, config = runtime._services(temp_home, None, ["test"], shared=True)
+    assert len(services) == 1
+    assert json.loads(config)["mcpServers"]["test"]["args"][-1] == "18080"
+
+
+@pytest.mark.parametrize("state", ["false bridge", "true host", "true container:other"])
+def test_gateway_requires_independent_running_network(state):
+    result = subprocess.CompletedProcess([], 0, stdout="a" * 64 + " " + state)
+    with patch.object(subprocess, "run", return_value=result):
+        with pytest.raises(ClaudeSwitchError):
+            runtime._gateway("docker", "vpn", "tailscale0")
+
+
+@pytest.mark.parametrize("interface", ["lo", "", 'tun0" accept', "eth*"])
+def test_invalid_interface_rejected_before_inspect(interface):
+    with pytest.raises(ClaudeSwitchError):
+        runtime._gateway("docker", "vpn", interface)
+
+
+def test_failed_firewall_stops_launch():
+    with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run:
+        with pytest.raises(ClaudeSwitchError, match="firewall"):
+            runtime._guard_network("docker", "agent", "tailscale0", 0)
+        rules = run.call_args.kwargs["input"]
+        assert "table inet cswap" in rules
+        assert 'meta skuid 1000 oifname != "tailscale0" reject' in rules
+        assert "container:agent" in run.call_args.args[0]
+        assert run.call_count == 1
+
+
+@pytest.mark.skipif(os.environ.get("CSWAP_TEST_ENGINE") not in ("docker", "podman"),
+                    reason="requires a local engine and cswap docker init")
+def test_shared_network_filter(temp_home):
+    engine = shutil.which(os.environ["CSWAP_TEST_ENGINE"])
+    name = "cswap-test-" + uuid.uuid4().hex
+    gateway = subprocess.check_output([
+        engine, "run", "--rm", "-d", "--pull=never", "--network", "bridge", runtime.IMAGE, "sleep", "120"
+    ], text=True).strip()
+    try:
+        assert runtime._gateway(engine, gateway, "eth0") == gateway
+        (temp_home / "docker-mcp.json").write_text(json.dumps({
+            "mcpServers": {"unreal": {"command": sys.executable, "args": ["-I", "-c", _MCP]}}
+        }))
+        services, config = runtime._services(temp_home, None, ["unreal"], shared=True)
+        with runtime._container(engine, name, services, gateway=gateway, interface="eth0"):
+            def execute(args):
+                return subprocess.run([engine, "exec", name, *args], capture_output=True,
+                                      check=True, timeout=15).stdout
+
+            _mcp_roundtrip(config, execute)
+            subprocess.run([engine, "exec", name, "python3", "-c", """
+import socket
+with socket.socket() as listener:
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    with socket.socket() as client:
+        client.settimeout(2)
+        assert client.connect_ex(listener.getsockname()) != 0
+"""], check=True, timeout=10)
+        with pytest.raises(ClaudeSwitchError, match="interface"):
+            with runtime._container(engine, name, [], gateway=gateway, interface="missing0"):
+                pytest.fail("launched without interface")
+    finally:
+        subprocess.run([engine, "rm", "-f", "-t", "0", gateway], capture_output=True)
+        subprocess.run([engine, "volume", "rm", name + "-home"], capture_output=True)
+
+
+@pytest.mark.parametrize("action", ["login", "run"])
+def test_shared_cli_routes_only_through_gateway(temp_home, monkeypatch, action):
+    switcher = PolicyStoreBase()._fleet(temp_home)
+    monkeypatch.setattr(cli, "ClaudeAccountSwitcher", lambda: switcher)
+    monkeypatch.setattr(shutil, "which", lambda name: name)
+    project = temp_home / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    argv = [action, "1", "--network-container", "vpn", "--vpn-interface", "wg0"]
+    with patch.object(runtime, "_gateway", return_value="a" * 64) as gateway, \
+            patch.object(runtime, "_container") as container, \
+            patch.object(runtime, "_check_login"), patch.object(runtime, "_exec", return_value=0):
+        with pytest.raises(SystemExit) as exc:
+            cli._docker_command(argv)
+        assert exc.value.code == 0
+        gateway.assert_called_once_with("docker", "vpn", "wg0")
+        assert container.call_args.args[2] == []
+        assert container.call_args.args[-2:] == ("a" * 64, "wg0")
+        with patch.object(runtime.proxy, "record_proxy", return_value="http://proxy.test"):
+            with pytest.raises(SystemExit) as exc:
+                cli._docker_command(argv)
+            assert exc.value.code == 1
+        container.assert_called_once()
